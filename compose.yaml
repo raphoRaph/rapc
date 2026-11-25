@@ -11,7 +11,7 @@ services:
                 ipv4_address: 10.5.0.5
 
     app:
-        image: alpine-apache-php8.3
+        image: miniconda-apache-php
         container_name: apache-php_c
         hostname: apache-php-hostname
         restart: always

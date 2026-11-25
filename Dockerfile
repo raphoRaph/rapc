@@ -1,34 +1,39 @@
-FROM alpine AS apache-php8.3-install
+FROM continuumio/miniconda3:latest AS apache-php-install
 
-LABEL version="1.0" maintainer="Julien Henriet"
+LABEL version="1.1" maintainer="Julien Henriet"
 
-RUN apk update \
-&& apk add apache2 \
-&& apk add php83 php83-mysqli phpmyadmin php83-apache2 php83-pdo php83-pdo_mysql \
-&& apk add php83-bz2 php83-ctype php83-curl php83-gd php83-iconv php83-mbstring php83-session php83-xmlwriter php83-zip \
-&& apk add php83-bcmath php83-fileinfo php83-intl php83-json php83-xml icu-data-full \
-&& rm -rf /var/cache/apk/*
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN echo "phpmyadmin phpmyadmin/dbconfig-install boolean false" | debconf-set-selections \
+&& echo "phpmyadmin phpmyadmin/reconfigure-webserver multiselect apache2" | debconf-set-selections \
+&& apt-get update \
+&& apt-get install -y --no-install-recommends apache2 libapache2-mod-php php php-mysql phpmyadmin \
+   php-bz2 php-curl php-gd php-mbstring php-xml php-zip php-bcmath php-intl \
+&& rm -rf /var/lib/apt/lists/*
 
 ################################################################################################
 
-FROM apache-php8.3-install AS apache-php8.3-config
+FROM apache-php-install AS apache-php-config
 
 ARG DOCUMENTROOT="/var/www/localhost/htdocs"
 
-RUN rm ${DOCUMENTROOT}/index.html \
-&& mkdir -p /var/lib/phpmyadmin/tmp \
-&& chown -R apache:apache /var/lib/phpmyadmin/ /etc/phpmyadmin/ \
-&& sed -i -E 's|^#(ServerName).*$|\1 127\.0\.0\.1:80|' /etc/apache2/httpd.conf \
-&& sed -i -E 's|^(display_errors)[[:space:]]*=[[:space:]]*Off$|\1 = On|' /etc/php83/php.ini \
-&& sed -i -E 's|^(display_startup_errors)[[:space:]]*=[[:space:]]*Off$|\1 = On|' /etc/php83/php.ini \
-&& sed -i -E "s|^(\\\$cfg\\['blowfish_secret'\\])(.*)\$|// \\1\\2\\n\\1 = sodium_hex2bin('f16ce59f45714194371b48fe362072dc3b019da7861558cd4ad29e4d6fb13851');|" /etc/phpmyadmin/config.inc.php \
-&& sed -i -E "s|^(\\\$cfg\\['Servers'\\]\\[\\\$i\\]\\['host'\\]).*\$|\\1 = 'mariadb\\-hostname';|" /etc/phpmyadmin/config.inc.php \
-&& sed -i -E "s|^//[[:space:]]*(\\\$cfg\\['Servers'\\]\\[\\\$i\\]\\['controluser'\\]).*\$|\\1 = 'pma';|" /etc/phpmyadmin/config.inc.php \
-&& sed -i -E "s|^//[[:space:]]*(\\\$cfg\\['Servers'\\]\\[\\\$i\\]\\['controlpass'\\]).*\$|\\1 = 'pma_pass';|" /etc/phpmyadmin/config.inc.php \
-&& echo "\$cfg['TempDir'] = '/var/lib/phpmyadmin/tmp';" >> /etc/phpmyadmin/config.inc.php \
-&& echo '// This search is case-sensitive and will match the exact string only. If your setup does not use SSL but is safe because you are using a local connection or private network, you can add your hostname or IP to the list. You can also remove the default entries to only include yours.' >> /etc/phpmyadmin/config.inc.php \
-&& echo "\$cfg['MysqlSslWarningSafeHosts'] = ['127.0.0.1', 'localhost', 'mariadb-hostname'];" >> /etc/phpmyadmin/config.inc.php
-
+RUN mkdir -p /etc/phpmyadmin/conf.d \
+&& { \
+  echo "<?php"; \
+  echo "\$cfg['blowfish_secret'] = sodium_hex2bin('f16ce59f45714194371b48fe362072dc3b019da7861558cd4ad29e4d6fb13851');"; \
+  echo "\$cfg['Servers'] = [1 => ["; \
+  echo "  'auth_type' => 'cookie', 'host' => 'mariadb-hostname', 'AllowNoPassword' => false,"; \
+  echo "  'controluser' => 'pma', 'controlpass' => 'pma_pass', 'pmadb' => 'phpmyadmin',"; \
+  echo "]];"; \
+  echo "\$cfg['MysqlSslWarningSafeHosts'] = ['127.0.0.1', 'localhost', 'mariadb-hostname'];"; \
+} > /etc/phpmyadmin/conf.d/rapc.php \
+# Apache: same document root as the original alpine image (mounted by compose.yaml)
+&& mkdir -p ${DOCUMENTROOT} \
+&& echo "ServerName 127.0.0.1:80" > /etc/apache2/conf-available/servername.conf \
+&& a2enconf servername \
+&& sed -i -E "s|DocumentRoot .*|DocumentRoot ${DOCUMENTROOT}|" /etc/apache2/sites-available/000-default.conf \
+&& sed -i -E 's|^(display_errors)[[:space:]]*=[[:space:]]*Off$|\1 = On|' /etc/php/*/apache2/php.ini \
+&& sed -i -E 's|^(display_startup_errors)[[:space:]]*=[[:space:]]*Off$|\1 = On|' /etc/php/*/apache2/php.ini
 
 # Inform the outside world that this port is opened
 EXPOSE 80
@@ -36,11 +41,16 @@ EXPOSE 80
 # RÉPERTOIRE DE TRAVAIL
 WORKDIR  ${DOCUMENTROOT}
 
-ENTRYPOINT  /usr/sbin/httpd -f /etc/apache2/httpd.conf -DFOREGROUND
+ENTRYPOINT ["apache2ctl", "-D", "FOREGROUND"]
 
-# docker build --tag=alpine-apache-php8.3 --target=apache-php8.3-config .
+# docker build --tag=miniconda-apache-php --target=apache-php-config .
 
 ################################################################################################
+################################################################################################
+
+FROM alpine AS phpmyadmin-sql
+RUN apk add --no-cache phpmyadmin
+
 ################################################################################################
 
 FROM alpine AS mariadb-install
@@ -57,7 +67,7 @@ FROM mariadb-install AS mariadb-config
 
 ARG ROOTPASS="root_pass"
 
-COPY --from=apache-php8.3-install  /usr/share/webapps/phpmyadmin/sql/create_tables.sql /tmp/create_tables.sql
+COPY --from=phpmyadmin-sql  /usr/share/webapps/phpmyadmin/sql/create_tables.sql /tmp/create_tables.sql
 
 RUN sed -i -E 's|^(skip\-networking)$|\1 = 0\nport = 3306|' /etc/my.cnf.d/mariadb-server.cnf \
 && mysql_install_db --user=mysql --datadir=/var/lib/mysql \
